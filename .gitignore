@@ -1,0 +1,5 @@
+.DS_Store
+mac/PortalStereo
+android/build/
+*.apk
+*.log
