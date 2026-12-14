@@ -46,15 +46,10 @@ case "$cmd" in
   deploy)
     "$DIR/android/build-apk.sh"
     APK="$DIR/android/build/portal-stereo.apk"
-    MAC_IP="$(ipconfig getifaddr en0 2>/dev/null || ipconfig getifaddr en1 2>/dev/null || true)"
     for s in $(adb devices | awk 'NR>1 && $2=="device" {print $1}'); do
-      echo "Installing on $s${MAC_IP:+ (server=$MAC_IP)}..."
+      echo "Installing open-box Portal Stereo APK on $s..."
       adb -s "$s" install -r "$APK"
-      if [ -n "$MAC_IP" ]; then
-        adb -s "$s" shell am start-foreground-service -n app.portal.stereo/.StereoService --es device_id "$s" --es server_ip "$MAC_IP"
-      else
-        adb -s "$s" shell am start-foreground-service -n app.portal.stereo/.StereoService --es device_id "$s"
-      fi
+      adb -s "$s" shell am start-foreground-service -n app.portal.stereo/.StereoService
       adb -s "$s" shell dumpsys deviceidle whitelist +app.portal.stereo >/dev/null 2>&1 || true
     done
     ;;

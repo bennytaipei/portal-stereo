@@ -57,7 +57,11 @@ public final class StereoService extends Service {
     static final byte TYPE_AUDIO_FEC16 = 0x08;  // Normalized Int16 primary block + optional staggered redundant block
 
     private final ClockSync clockSync = new ClockSync();
+    private SyncAudioPlayer.ClockProvider macClockProvider;
+    private SyncAudioPlayer.ClockProvider peerClockProvider;
     private SyncAudioPlayer player;
+    private PeerRelay peerRelay;
+    private volatile long lastMacAudioMs = 0;
     private AudioManager audioManager;
     private WifiManager.WifiLock wifiLock;
     private WifiManager.MulticastLock multicastLock;
@@ -81,19 +85,46 @@ public final class StereoService extends Service {
     private final AtomicInteger volSeq = new AtomicInteger(1);
 
     private BroadcastReceiver volReceiver;
+    static volatile StereoService instance;
     static volatile String statusLine = "Starting...";
 
     @Override
     public void onCreate() {
         super.onCreate();
+        instance = this;
         audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+        macClockProvider = SyncAudioPlayer.wrapClockSync(clockSync);
         player = new SyncAudioPlayer(clockSync);
 
+        peerRelay = new PeerRelay(this, new PeerRelay.Callbacks() {
+            @Override
+            public boolean isMacStudioStreaming() {
+                return (System.currentTimeMillis() - lastMacAudioMs) < 3500L;
+            }
+
+            @Override
+            public void onPeerAudioBlock(int streamId, long frameIdx, long playMasterNs, float[] mono240, boolean isMasterLocal) {
+                player.setClockProvider(isMasterLocal ? SyncAudioPlayer.LOCAL_MASTER_CLOCK : peerClockProvider);
+                player.enqueueBlock(streamId, frameIdx, playMasterNs, 1.0f, mono240, SyncAudioPlayer.BLOCK_FRAMES, false);
+            }
+
+            @Override
+            public void onPeerVolumeSync(int vol) {
+                applyRemoteVolume(vol);
+            }
+
+            @Override
+            public int getLocalMusicVol() {
+                return getMusicVol();
+            }
+        });
+        peerClockProvider = SyncAudioPlayer.wrapClockSync(peerRelay.peerClockSync);
+
+        // Open-box zero-bound ID: use auto-generated persistent nodeId unless explicitly overridden
         SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
         String savedId = sp.getString("device_id", null);
         if (savedId == null || savedId.isEmpty()) {
-            String aid = Settings.Secure.getString(getContentResolver(), Settings.Secure.ANDROID_ID);
-            savedId = (aid != null && !aid.isEmpty()) ? ("portal-" + aid) : "portal-unknown";
+            savedId = "portal-" + peerRelay.getNodeId();
             sp.edit().putString("device_id", savedId).apply();
         }
         deviceId = savedId;
@@ -121,12 +152,19 @@ public final class StereoService extends Service {
         registerVolumeReceiver();
         startNetworking();
         player.start();
-        Log.i(TAG, "Portal Stereo service created: deviceId=" + deviceId + " vol=" + lastObservedVol + "/" + getMusicMaxVol());
+        peerRelay.start();
+        Log.i(TAG, "Portal Stereo service created (open-box): deviceId=" + deviceId + " nodeId=" + peerRelay.getNodeId()
+                + " vol=" + lastObservedVol + "/" + getMusicMaxVol());
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null) {
+            if ("SWAP_LR".equals(intent.getAction()) && peerRelay != null) {
+                peerRelay.toggleSwapLeftRight();
+            } else if ("TEST_CHIME".equals(intent.getAction()) && peerRelay != null) {
+                peerRelay.playStandaloneTestChime();
+            }
             String extraId = intent.getStringExtra("device_id");
             if (extraId != null && !extraId.isEmpty()) {
                 deviceId = extraId;
@@ -155,7 +193,9 @@ public final class StereoService extends Service {
             try { unregisterReceiver(volReceiver); } catch (Exception ignored) {}
             volReceiver = null;
         }
+        if (peerRelay != null) peerRelay.stop();
         if (player != null) player.stop();
+        instance = null;
         if (udpSocket != null) { try { udpSocket.close(); } catch (Exception ignored) {} }
         if (tcpServer != null) { try { tcpServer.close(); } catch (Exception ignored) {} }
         releaseLocks();
@@ -251,6 +291,7 @@ public final class StereoService extends Service {
         if (!syncPortalButtons) return;
         if (System.currentTimeMillis() < suppressVolReportUntilMs) return;
         sendVolEvent(cur, getMusicMaxVol());
+        if (peerRelay != null) peerRelay.broadcastPeerVolume(cur);
     }
 
     private void applyRemoteVolume(int targetVol) {
@@ -434,6 +475,8 @@ public final class StereoService extends Service {
                     for (int i = 0; i < frameCount; i++) {
                         pcmScratch[i] = pcmBb.getShort() * inv;
                     }
+                    player.setClockProvider(macClockProvider);
+                    lastMacAudioMs = System.currentTimeMillis();
                     player.enqueueBlock(streamId, frameIdx, playMacNs, 1.0f, pcmScratch, frameCount, false);
 
                     // Decode staggered redundant FEC copy if present!
@@ -467,6 +510,8 @@ public final class StereoService extends Service {
                     for (int i = 0; i < frameCount; i++) {
                         pcmScratch[i] = pcmBb.getFloat();
                     }
+                    player.setClockProvider(macClockProvider);
+                    lastMacAudioMs = System.currentTimeMillis();
                     player.enqueueBlock(streamId, frameIdx, playMacNs, gain, pcmScratch, frameCount, false);
                 }
                 if (role != 0) assignedRole = role;
@@ -541,15 +586,13 @@ public final class StereoService extends Service {
                     if (nowMs - lastHelloMs >= 2000L) {
                         lastHelloMs = nowMs;
                         sendHello();
-                        String roleStr = (assignedRole == 1) ? "LEFT" : (assignedRole == 2) ? "RIGHT" : "PAIRING";
-                        String pathStr = usbTcpConnected ? "USB+WiFi" : "WiFi";
-                        statusLine = roleStr + " (" + pathStr + ") • sync "
-                                + String.format("%+.1fms", player.getLastSyncErrorUs() / 1000.0)
-                                + " • drop " + String.format("%.4f%%", player.getDropPpm() / 10000.0)
-                                + " • vol " + getMusicVol() + "/" + getMusicMaxVol();
+                        updateStatusLine(srv);
                     }
                 } else {
-                    statusLine = "Waiting for Mac Studio beacon...";
+                    if (nowMs - lastHelloMs >= 2000L) {
+                        lastHelloMs = nowMs;
+                        updateStatusLine(null);
+                    }
                     fastSyncRemaining = 12;
                 }
                 Thread.sleep(100);
@@ -558,6 +601,21 @@ public final class StereoService extends Service {
                 Log.w(TAG, "controlLoop warn: " + t.getMessage());
             }
         }
+    }
+
+    private void updateStatusLine(InetAddress macSrv) {
+        String peerInfo = (peerRelay != null) ? peerRelay.getPeerSummary() : "";
+        String macInfo = (macSrv != null && (System.currentTimeMillis() - lastMacAudioMs) < 5000L)
+                ? ("Mac (" + (usbTcpConnected ? "USB" : "WiFi") + ")")
+                : (macSrv != null ? "Mac Ready" : "Standalone (Mac Off)");
+        statusLine = peerInfo + "\n" + macInfo
+                + " • sync " + String.format("%+.1fms", player.getLastSyncErrorUs() / 1000.0)
+                + " • drop " + String.format("%.4f%%", player.getDropPpm() / 10000.0)
+                + " • vol " + getMusicVol() + "/" + getMusicMaxVol();
+    }
+
+    PeerRelay getPeerRelay() {
+        return peerRelay;
     }
 
     private void sendSyncReq() {

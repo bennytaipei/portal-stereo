@@ -27,7 +27,14 @@ final class SyncAudioPlayer {
     private static final long IDLE_PAUSE_NS = 1_500_000_000L; // pause after 1.5s silence
     private static final long NS_PER_SEC = 1_000_000_000L;
 
-    private final ClockSync clockSync;
+    interface ClockProvider {
+        boolean isLocked();
+        long getOffsetNs();
+        int getMinRttUs();
+        long nowMasterNs();
+    }
+
+    private volatile ClockProvider activeClock;
 
     // Precomputed 256-phase x 8-tap Blackman-Harris windowed-sinc polyphase resampler table.
     // Flat passband (±0.02 dB) up to 20 kHz with >90 dB alias rejection — preserves cymbal air,
@@ -106,9 +113,29 @@ final class SyncAudioPlayer {
     private volatile long missedRenderedFrames = 0;
     private volatile int lastDropPpm = 0; // parts per million (100 ppm = 0.01%)
 
-    SyncAudioPlayer(ClockSync clockSync) {
-        this.clockSync = clockSync;
+    SyncAudioPlayer(ClockSync defaultClockSync) {
+        this.activeClock = wrapClockSync(defaultClockSync);
         Arrays.fill(ringFrameIdx, -1L);
+    }
+
+    static ClockProvider wrapClockSync(final ClockSync cs) {
+        return new ClockProvider() {
+            @Override public boolean isLocked() { return cs.isLocked(); }
+            @Override public long getOffsetNs() { return cs.getMacOffsetNs(); }
+            @Override public int getMinRttUs() { return cs.getMinRttUs(); }
+            @Override public long nowMasterNs() { return cs.nowMacNs(); }
+        };
+    }
+
+    static final ClockProvider LOCAL_MASTER_CLOCK = new ClockProvider() {
+        @Override public boolean isLocked() { return true; }
+        @Override public long getOffsetNs() { return 0L; }
+        @Override public int getMinRttUs() { return 0; }
+        @Override public long nowMasterNs() { return System.nanoTime(); }
+    };
+
+    void setClockProvider(ClockProvider provider) {
+        if (provider != null) this.activeClock = provider;
     }
 
     int getLastSyncErrorUs() {
@@ -299,7 +326,7 @@ final class SyncAudioPlayer {
                 synchronized (ringLock) {
                     if (!playing) {
                         while (running && (packetsInStream < 3
-                                || !clockSync.isLocked()
+                                || !activeClock.isLocked()
                                 || (System.nanoTime() - lastPacketLocalNs) > IDLE_PAUSE_NS)) {
                             try {
                                 ringLock.wait(50);
@@ -339,7 +366,7 @@ final class SyncAudioPlayer {
                         track.pause();
                         track.flush();
                     }
-                    long nowMac = clockSync.nowMacNs();
+                    long nowMac = activeClock.nowMasterNs();
                     long waitNs = localOriginMacNs - nowMac - 245_000_000L;
                     if (waitNs > 2_000_000L && waitNs < 2_000_000_000L) {
                         try {
@@ -385,7 +412,7 @@ final class SyncAudioPlayer {
                     }
                 }
 
-                long macOffset = clockSync.getMacOffsetNs();
+                long macOffset = activeClock.getOffsetNs();
                 long nextWriteMacNs;
                 if (hasTs) {
                     long queuedFrames = writtenFrames - tsAnchorFrame;
@@ -503,7 +530,7 @@ final class SyncAudioPlayer {
                     float rPeak = lastRxPeak;
                     lastRxPeak = 0f;
                     Log.d(TAG, String.format("syncErr=%+.0fus rtt=%dus rxP=%.3f outP=%.3f buf=%dms drop=%dppm(%.4f%%) pkts=%d",
-                            filteredErrorUs, clockSync.getMinRttUs(), rPeak, chunkPeak,
+                            filteredErrorUs, activeClock.getMinRttUs(), rPeak, chunkPeak,
                             (int) ((localHighest - readPosD) * 1000.0 / SAMPLE_RATE),
                             lastDropPpm, lastDropPpm / 10000.0, localPkts));
                 }
