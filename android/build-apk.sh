@@ -5,7 +5,13 @@ DIR="$(cd "$(dirname "$0")" && pwd)"
 SDK="${ANDROID_HOME:-/opt/homebrew/share/android-commandlinetools}"
 BT="$SDK/build-tools/30.0.3"
 ANDROID_JAR="$SDK/platforms/android-30/android.jar"
-export JAVA_HOME="${JAVA_HOME:-/opt/homebrew/opt/openjdk@17}"
+if [ ! -x "${JAVA_HOME:-}/bin/javac" ]; then
+  if [ -x "/opt/homebrew/opt/openjdk@17/bin/javac" ]; then
+    export JAVA_HOME="/opt/homebrew/opt/openjdk@17"
+  elif [ -x "/usr/local/opt/openjdk@17/bin/javac" ]; then
+    export JAVA_HOME="/usr/local/opt/openjdk@17"
+  fi
+fi
 export PATH="$JAVA_HOME/bin:$PATH"
 JAVAC="$JAVA_HOME/bin/javac"
 KEYSTORE="${KEYSTORE:-$HOME/.android/debug.keystore}"
