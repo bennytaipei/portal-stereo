@@ -936,25 +936,44 @@ final class PortalStereoEngine {
         return nil
     }
 
-    private func runAdb(_ adbPath: String, _ args: [String]) -> String {
+    private func runAdb(_ adbPath: String, _ args: [String], timeoutSec: Double = 3.0) -> String {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: adbPath)
         proc.arguments = args
         let pipe = Pipe()
         proc.standardOutput = pipe
-        proc.standardError = Pipe()
+        proc.standardError = FileHandle.nullDevice
+        proc.standardInput = FileHandle.nullDevice
+        var outputData = Data()
+        let readDone = DispatchSemaphore(value: 0)
         do {
             try proc.run()
-            proc.waitUntilExit()
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            return String(data: data, encoding: .utf8) ?? ""
         } catch {
             return ""
         }
+        DispatchQueue.global(qos: .utility).async {
+            outputData = pipe.fileHandleForReading.readDataToEndOfFile()
+            readDone.signal()
+        }
+        if readDone.wait(timeout: .now() + timeoutSec) == .timedOut {
+            proc.terminate()
+            try? pipe.fileHandleForReading.close()
+            return ""
+        }
+        proc.waitUntilExit()
+        return String(data: outputData, encoding: .utf8) ?? ""
     }
 
     private func usbMonitorLoop() {
         while running {
+            // Fast path: immediately retry direct connect on any existing disconnected tunnel
+            stateLock.lock()
+            let currentTunnels = Array(usbTunnels.values)
+            stateLock.unlock()
+            for t in currentTunnels where !t.isConnected {
+                if t.connect() { notifyUI() }
+            }
+
             if let adb = findAdbPath() {
                 let out = runAdb(adb, ["devices"])
                 var attached = Set<String>()
@@ -965,15 +984,17 @@ final class PortalStereoEngine {
                     }
                 }
 
-                // Tear down disconnected USB tunnels
-                stateLock.lock()
-                let existingIds = Array(usbTunnels.keys)
-                stateLock.unlock()
-                for id in existingIds where !attached.contains(id) {
+                // Tear down disconnected USB tunnels only if adb returned a valid list
+                if !out.isEmpty {
                     stateLock.lock()
-                    let t = usbTunnels.removeValue(forKey: id)
+                    let existingIds = Array(usbTunnels.keys)
                     stateLock.unlock()
-                    t?.disconnect()
+                    for id in existingIds where !attached.contains(id) {
+                        stateLock.lock()
+                        let t = usbTunnels.removeValue(forKey: id)
+                        stateLock.unlock()
+                        t?.disconnect()
+                    }
                 }
 
                 // Ensure adb forward + active TCP connection for every attached Portal
@@ -992,14 +1013,18 @@ final class PortalStereoEngine {
                     stateLock.unlock()
 
                     if !tunnel.isConnected {
-                        _ = runAdb(adb, ["-s", serial, "forward", "tcp:\(port)", "tcp:\(PORTAL_TCP_PORT)"])
-                        if tunnel.connect() {
+                        if !tunnel.connect() {
+                            _ = runAdb(adb, ["-s", serial, "forward", "tcp:\(port)", "tcp:\(PORTAL_TCP_PORT)"])
+                            if tunnel.connect() {
+                                notifyUI()
+                            }
+                        } else {
                             notifyUI()
                         }
                     }
                 }
             }
-            Thread.sleep(forTimeInterval: 3.0)
+            Thread.sleep(forTimeInterval: 2.0)
         }
     }
 
@@ -1532,6 +1557,13 @@ final class PortalStereoEngine {
                         sendUdp(base, length: 16, to: a)
                     }
                 }
+                // 4) Keepalive over every active USB TCP tunnel so idle sockets never time out
+                stateLock.lock()
+                let activeTunnels = Array(usbTunnels.values)
+                stateLock.unlock()
+                for t in activeTunnels where t.isConnected {
+                    _ = t.sendPacket(base, length: 16)
+                }
             }
             if fastCount > 0 {
                 fastCount -= 1
@@ -1634,12 +1666,18 @@ final class PortalStereoEngine {
             stateLock.lock()
             let chimeLeft = testChimeRemainingFrames
             var chimeCur = testChimeCursor
-            let targetLatNs = Int64(config.targetLatencyMs) * 1_000_000
+            let baseLatMs = config.targetLatencyMs
             let dualMono = config.dualMono
             let dspOn = config.studioDspEnabled ?? true
             let onlinePeers = peers.values.filter { $0.isOnline }
             let tunnelMap = usbTunnels
             stateLock.unlock()
+
+            // Auto-adaptive Wi-Fi scan protection: if any online Portal is running over Wi-Fi
+            // (not USB), raise playout cushion to >= 550ms to absorb macOS en1 off-channel scans!
+            let allOnUsb = !onlinePeers.isEmpty && onlinePeers.allSatisfy { tunnelMap[$0.deviceId]?.isConnected == true }
+            let effectiveLatMs = allOnUsb ? baseLatMs : max(550, baseLatMs)
+            let targetLatNs = Int64(effectiveLatMs) * 1_000_000
 
             var gotAudio = false
             if chimeLeft > 0 {

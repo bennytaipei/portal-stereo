@@ -355,7 +355,7 @@ public final class StereoService extends Service {
                 Socket cli = tcpServer.accept();
                 cli.setTcpNoDelay(true);
                 cli.setReceiveBufferSize(256 * 1024);
-                cli.setSoTimeout(6000);
+                cli.setSoTimeout(15000);
                 Log.i(TAG, "USB TCP tunnel connected from Mac Studio!");
                 handleTcpClient(cli);
             } catch (Throwable t) {
