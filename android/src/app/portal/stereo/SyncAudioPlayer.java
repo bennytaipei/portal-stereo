@@ -179,7 +179,8 @@ final class SyncAudioPlayer {
         if (frameCount != BLOCK_FRAMES || frameIndex < 0) return;
         long now = System.nanoTime();
         synchronized (ringLock) {
-            if (streamId != activeStreamId) {
+            boolean frameJumpedBack = !isRedundantCopy && highestFrameReceived > 48000 && frameIndex < highestFrameReceived - 48000;
+            if (streamId != activeStreamId || frameJumpedBack) {
                 if (isRedundantCopy) return; // never open a stream from a stale redundant tail
                 activeStreamId = streamId;
                 Arrays.fill(ringFrameIdx, -1L);
@@ -439,14 +440,18 @@ final class SyncAudioPlayer {
                         filteredErrorUs = 0.0;
                         continue;
                     } else if (errorNs > 1_000_000L) {
+                        // Advance readPosD toward synchronized frame, never past buffered audio,
+                        // and ALWAYS fall through to render & track.write() so AudioTrack never starves!
                         double skipFrames = (errorNs * (double) SAMPLE_RATE) / (double) NS_PER_SEC;
                         double targetPos = readPosD + skipFrames;
                         double maxSafePos = Math.max(readPosD, (double) (localHighest - BLOCK_FRAMES));
-                        readPosD = Math.min(targetPos, maxSafePos);
-                        fadeInSamplesRemaining = 96;
+                        double newPos = Math.min(targetPos, maxSafePos);
+                        if (newPos > readPosD + 8.0) {
+                            readPosD = newPos;
+                            fadeInSamplesRemaining = 96;
+                        }
                         filteredErrorUs = 0.0;
-                        lastSyncErrorUs = (int) errorUs;
-                        continue;
+                        lastSyncErrorUs = (int) Math.max(-50000.0, Math.min(50000.0, errorUs));
                     }
                 }
 

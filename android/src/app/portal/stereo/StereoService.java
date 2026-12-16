@@ -376,6 +376,16 @@ public final class StereoService extends Service {
              DataInputStream in = new DataInputStream(new BufferedInputStream(s.getInputStream(), 65536));
              DataOutputStream out = new DataOutputStream(s.getOutputStream())) {
 
+            // Immediately announce our open-box deviceId over USB TCP so Mac binds this tunnel automatically!
+            try {
+                byte[] helloPkt = buildHelloPacket();
+                synchronized (outLock) {
+                    out.writeInt(helloPkt.length);
+                    out.write(helloPkt);
+                    out.flush();
+                }
+            } catch (Throwable ignored) {}
+
             // Background USB TCP sync-probe thread (<0.6ms RTT -> ultra-tight clock lock!)
             final boolean[] connAlive = new boolean[] { true };
             Thread usbSyncThread = new Thread(() -> {
@@ -634,28 +644,31 @@ public final class StereoService extends Service {
         } catch (Exception ignored) {}
     }
 
+    private byte[] buildHelloPacket() {
+        byte[] idBytes = deviceId.getBytes(StandardCharsets.UTF_8);
+        int idLen = Math.min(idBytes.length, 64);
+        ByteBuffer bb = ByteBuffer.allocate(24 + idLen).order(ByteOrder.BIG_ENDIAN);
+        bb.putInt(MAGIC);
+        bb.put(TYPE_HELLO);
+        bb.put((byte) getMusicVol());
+        bb.put((byte) getMusicMaxVol());
+        bb.put((byte) assignedRole);
+        bb.putInt(player.getLastSyncErrorUs());
+        bb.putInt(clockSync.getMinRttUs());
+        bb.putShort((short) PORT_LOCAL_UDP);
+        bb.put((byte) idLen);
+        bb.put(idBytes, 0, idLen);
+        bb.putInt(player.getDropPpm());
+        bb.put((byte) (usbTcpConnected ? 0x01 : 0x00));
+        return bb.array();
+    }
+
     private void sendHello() {
         InetAddress srv = serverAddr;
         DatagramSocket s = udpSocket;
         if (srv == null || s == null || s.isClosed()) return;
         try {
-            byte[] idBytes = deviceId.getBytes(StandardCharsets.UTF_8);
-            int idLen = Math.min(idBytes.length, 64);
-            // Extended HELLO: appends 4-byte dropPpm + 1-byte flags (bit0 = usbTcpConnected)
-            ByteBuffer bb = ByteBuffer.allocate(24 + idLen).order(ByteOrder.BIG_ENDIAN);
-            bb.putInt(MAGIC);
-            bb.put(TYPE_HELLO);
-            bb.put((byte) getMusicVol());
-            bb.put((byte) getMusicMaxVol());
-            bb.put((byte) assignedRole);
-            bb.putInt(player.getLastSyncErrorUs());
-            bb.putInt(clockSync.getMinRttUs());
-            bb.putShort((short) PORT_LOCAL_UDP);
-            bb.put((byte) idLen);
-            bb.put(idBytes, 0, idLen);
-            bb.putInt(player.getDropPpm());
-            bb.put((byte) (usbTcpConnected ? 0x01 : 0x00));
-            byte[] data = bb.array();
+            byte[] data = buildHelloPacket();
             s.send(new DatagramPacket(data, data.length, srv, serverPort));
         } catch (Exception ignored) {}
     }

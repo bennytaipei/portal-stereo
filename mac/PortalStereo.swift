@@ -253,14 +253,16 @@ final class StereoRingBuffer {
 // MARK: - USB TCP Tunnel (Zero-Loss Primary Transport via ADB Forward)
 
 final class UsbTcpTunnel {
-    let deviceId: String
+    let adbSerial: String
     let localPort: UInt16
+    var remoteDeviceId: String?
+    var onRemoteDeviceId: ((String) -> Void)?
     private let sendLock = NSLock()
     private var fd: Int32 = -1
     private var alive = false
 
-    init(deviceId: String, localPort: UInt16) {
-        self.deviceId = deviceId
+    init(adbSerial: String, localPort: UInt16) {
+        self.adbSerial = adbSerial
         self.localPort = localPort
     }
 
@@ -314,7 +316,7 @@ final class UsbTcpTunnel {
 
         // Dedicated reader loop to answer USB SYNC_REQ probes with <0.5ms RTT!
         let t = Thread { [weak self] in self?.recvLoop(sock: sock) }
-        t.name = "pstr-usb-rx-\(deviceId)"
+        t.name = "pstr-usb-rx-\(adbSerial)"
         t.qualityOfService = .userInteractive
         t.start()
         return true
@@ -373,7 +375,14 @@ final class UsbTcpTunnel {
 
             let magic = body.withUnsafeBufferPointer { readBE32($0.baseAddress!, 0) }
             if magic != PSTR_MAGIC { continue }
-            if body[4] == TYPE_SYNC_REQ && plen >= 20 {
+            if body[4] == TYPE_HELLO && plen >= 19 {
+                let idLen = Int(body[18])
+                if plen >= 19 + idLen && idLen > 0,
+                   let rid = String(bytes: body[19..<(19 + idLen)], encoding: .utf8) {
+                    remoteDeviceId = rid
+                    onRemoteDeviceId?(rid)
+                }
+            } else if body[4] == TYPE_SYNC_REQ && plen >= 20 {
                 let t1 = body.withUnsafeBufferPointer { readBE64($0.baseAddress!, 8) }
                 let seq = body.withUnsafeBufferPointer { readBE32($0.baseAddress!, 16) }
                 let t3 = monotonicNowNs()
@@ -836,7 +845,8 @@ final class PortalStereoEngine {
     private let stateLock = NSLock()
     private var config: PortalStereoConfig
     private var peers: [String: PortalPeer] = [:]
-    private var usbTunnels: [String: UsbTcpTunnel] = [:]
+    private var usbTunnels: [String: UsbTcpTunnel] = [:]          // keyed by ADB serial
+    private var usbTunnelsByDeviceId: [String: UsbTcpTunnel] = [:] // keyed by open-box peer deviceId
     private var nextUsbPort: UInt16 = 49831
     private var configSeq: UInt32 = 1
 
@@ -921,6 +931,7 @@ final class PortalStereoEngine {
         stateLock.lock()
         let tunnels = Array(usbTunnels.values)
         usbTunnels.removeAll()
+        usbTunnelsByDeviceId.removeAll()
         stateLock.unlock()
         for t in tunnels { t.disconnect() }
         if udpFd >= 0 { close(udpFd); udpFd = -1 }
@@ -992,6 +1003,7 @@ final class PortalStereoEngine {
                     for id in existingIds where !attached.contains(id) {
                         stateLock.lock()
                         let t = usbTunnels.removeValue(forKey: id)
+                        if let rid = t?.remoteDeviceId { usbTunnelsByDeviceId.removeValue(forKey: rid) }
                         stateLock.unlock()
                         t?.disconnect()
                     }
@@ -1007,7 +1019,15 @@ final class PortalStereoEngine {
                     } else {
                         port = nextUsbPort
                         nextUsbPort &+= 1
-                        usbTunnels[serial] = UsbTcpTunnel(deviceId: serial, localPort: port)
+                        let nt = UsbTcpTunnel(adbSerial: serial, localPort: port)
+                        nt.onRemoteDeviceId = { [weak self, weak nt] rid in
+                            guard let self = self, let t = nt else { return }
+                            self.stateLock.lock()
+                            self.usbTunnelsByDeviceId[rid] = t
+                            self.stateLock.unlock()
+                            self.notifyUI()
+                        }
+                        usbTunnels[serial] = nt
                     }
                     let tunnel = usbTunnels[serial]!
                     stateLock.unlock()
@@ -1183,7 +1203,7 @@ final class PortalStereoEngine {
         stateLock.lock()
         let peerList = peers.values.sorted(by: { $0.role < $1.role }).map { p in
             let rStr = p.role == ROLE_LEFT ? "LEFT" : (p.role == ROLE_RIGHT ? "RIGHT" : "UNASSIGNED")
-            let usbOk = (usbTunnels[p.deviceId]?.isConnected ?? false) || p.usbReported
+            let usbOk = (usbTunnelsByDeviceId[p.deviceId]?.isConnected ?? usbTunnels[p.deviceId]?.isConnected ?? false) || p.usbReported
             return (p.deviceId, p.ip, rStr, p.isOnline, usbOk, p.volCurrent, p.volMax, p.syncErrorUs, p.minRttUs, p.dropPpm)
         }
         let snap = StatusSnapshot(
@@ -1497,7 +1517,7 @@ final class PortalStereoEngine {
             writeBE32(base, 12, seq)
             sendUdp(base, length: 16, to: peer.addr)
             stateLock.lock()
-            let tunnel = usbTunnels[peer.deviceId]
+            let tunnel = usbTunnelsByDeviceId[peer.deviceId] ?? usbTunnels[peer.deviceId]
             stateLock.unlock()
             _ = tunnel?.sendPacket(base, length: 16)
         }
@@ -1654,7 +1674,7 @@ final class PortalStereoEngine {
         let histR = FecHistory()
         let histM = FecHistory()
 
-        var streamId: UInt32 = 1
+        var streamId: UInt32 = UInt32.random(in: 1000...0x7FFF_FFFF)
         var frameIndex: Int64 = 0
         var streamStartMacNs: Int64 = 0
         var active = false
@@ -1670,12 +1690,15 @@ final class PortalStereoEngine {
             let dualMono = config.dualMono
             let dspOn = config.studioDspEnabled ?? true
             let onlinePeers = peers.values.filter { $0.isOnline }
-            let tunnelMap = usbTunnels
+            let tunnelByDev = usbTunnelsByDeviceId
+            let tunnelBySer = usbTunnels
             stateLock.unlock()
 
             // Auto-adaptive Wi-Fi scan protection: if any online Portal is running over Wi-Fi
             // (not USB), raise playout cushion to >= 550ms to absorb macOS en1 off-channel scans!
-            let allOnUsb = !onlinePeers.isEmpty && onlinePeers.allSatisfy { tunnelMap[$0.deviceId]?.isConnected == true }
+            let allOnUsb = !onlinePeers.isEmpty && onlinePeers.allSatisfy {
+                (tunnelByDev[$0.deviceId] ?? tunnelBySer[$0.deviceId])?.isConnected == true
+            }
             let effectiveLatMs = allOnUsb ? baseLatMs : max(550, baseLatMs)
             let targetLatNs = Int64(effectiveLatMs) * 1_000_000
 
@@ -1887,7 +1910,7 @@ final class PortalStereoEngine {
                 }
 
                 // 1) Primary path: Bit-exact LOSSLESS 32-bit Float32 over USB TCP (144 dB dynamic range, 0% loss!)
-                let tunnel = tunnelMap[peer.deviceId]
+                let tunnel = tunnelByDev[peer.deviceId] ?? tunnelBySer[peer.deviceId]
                 var sentOverUsb = false
                 if let t = tunnel, t.isConnected {
                     let usbLen = packFloat32Packet(
