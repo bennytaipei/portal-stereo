@@ -115,7 +115,7 @@ struct PortalStereoConfig: Codable {
     static let defaultConfig = PortalStereoConfig(
         leftDeviceId: "",
         rightDeviceId: "",
-        targetLatencyMs: 350,
+        targetLatencyMs: 270,
         syncPortalButtons: true,
         dualMono: false,
         syncedPortalVolume: -1,
