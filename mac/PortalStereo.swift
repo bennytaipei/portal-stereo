@@ -1018,6 +1018,11 @@ final class PortalStereoEngine {
     private var blackHoleId: AudioDeviceID = 0
     private var ioProcId: AudioDeviceIOProcID?
     private var blackHoleCaptureReady = false
+    private var blackHoleCaptureStarting = false
+    private var blackHoleLastCallbackNs: Int64 = 0
+    private var needsCoreAudioRecovery = false
+    private var caRestartListenerBlock: AudioObjectPropertyListenerBlock?
+    private var caDevicesListenerBlock: AudioObjectPropertyListenerBlock?
     private var previousOutputId: AudioDeviceID = 0
 
     // Stereo Mic (Portal L/R mics -> Mac virtual input device)
@@ -1036,6 +1041,10 @@ final class PortalStereoEngine {
     private var micLastRxRNc: Int64 = 0
     private var micAecL: Bool = false
     private var micAecR: Bool = false
+    private var micSilencedL: Bool = false
+    private var micSilencedR: Bool = false
+    private var micLastCallbackNs: Int64 = 0
+    private var lastUnsilenceAttemptNs: [String: Int64] = [:]
     private let wavTapLock = NSLock()
     private var wavTapActive: Bool = false
     private var wavTapSamples: [Int16] = []
@@ -1064,33 +1073,23 @@ final class PortalStereoEngine {
 
     func start() -> Bool {
         signal(SIGPIPE, SIG_IGN)
-        guard let bh = CoreAudioHelper.findBlackHole2ch() else {
-            fputs("ERROR: BlackHole 2ch audio device not found!\n", stderr)
-            return false
+        if let bh = CoreAudioHelper.findBlackHole2ch() {
+            blackHoleId = bh
+            CoreAudioHelper.ensureSampleRate(bh, rate: SAMPLE_RATE)
+        } else {
+            fputs("WARN: BlackHole 2ch not found at startup; will auto-attach when available\n", stderr)
+            blackHoleId = 0
         }
-        blackHoleId = bh
-        CoreAudioHelper.ensureSampleRate(bh, rate: SAMPLE_RATE)
 
         guard setupUdpSocket() else { return false }
         setupHttpSocket()
 
         running = true
+        registerCoreAudioListeners()
         _ = startVirtualMicOutput()
-
-        // Start BlackHole 2ch input capture off the main thread so a macOS TCC Microphone
-        // permission prompt (after rebuilding an ad-hoc signed binary) never blocks the menu bar,
-        // HTTP API, USB tunnels, or Portal stereo mic reception.
-        let bhThread = Thread { [weak self] in
-            guard let self = self else { return }
-            let ok = self.startBlackHoleCapture()
-            self.stateLock.lock()
-            self.blackHoleCaptureReady = ok
-            self.stateLock.unlock()
-            self.notifyUI()
+        if blackHoleId != 0 {
+            triggerAsyncBlackHoleCaptureStart()
         }
-        bhThread.name = "pstr-bh-init"
-        bhThread.qualityOfService = .userInitiated
-        bhThread.start()
 
         let recvThread = Thread { [weak self] in self?.udpRecvLoop() }
         recvThread.name = "pstr-udp-recv"
@@ -1124,12 +1123,8 @@ final class PortalStereoEngine {
 
     func stop() {
         running = false
-        blackHoleCaptureReady = false
-        if let pid = ioProcId, blackHoleId != 0 {
-            AudioDeviceStop(blackHoleId, pid)
-            AudioDeviceDestroyIOProcID(blackHoleId, pid)
-            ioProcId = nil
-        }
+        unregisterCoreAudioListeners()
+        stopBlackHoleCapture()
         stopVirtualMicOutput()
         stateLock.lock()
         let tunnels = Array(usbTunnels.values)
@@ -1250,8 +1245,9 @@ final class PortalStereoEngine {
                     }
                 }
             }
-            if micOutputDeviceId == 0 && (config.micEnabled ?? true) {
-                if startVirtualMicOutput() { notifyUI() }
+            checkAndRecoverCoreAudio()
+            if let adb = findAdbPath() {
+                checkAndUnsilencePortalMics(adb: adb)
             }
             Thread.sleep(forTimeInterval: 2.0)
         }
@@ -1426,6 +1422,7 @@ final class PortalStereoEngine {
 
         let now = monotonicNowNs()
         let aecOn = (flags & 0x01) != 0
+        let silenced = (flags & 0x08) != 0
         if role == ROLE_LEFT {
             let peak = micLeftRing.pushInt16LE(pcmPtr, frames: frameCount)
             stateLock.lock()
@@ -1433,6 +1430,7 @@ final class PortalStereoEngine {
             micPeakL = max(peak, micPeakL * 0.85)
             micLastRxLNs = now
             micAecL = aecOn
+            micSilencedL = silenced
             stateLock.unlock()
         } else if role == ROLE_RIGHT {
             let peak = micRightRing.pushInt16LE(pcmPtr, frames: frameCount)
@@ -1441,6 +1439,7 @@ final class PortalStereoEngine {
             micPeakR = max(peak, micPeakR * 0.85)
             micLastRxRNc = now
             micAecR = aecOn
+            micSilencedR = silenced
             stateLock.unlock()
         }
     }
@@ -1456,6 +1455,7 @@ final class PortalStereoEngine {
         var pid: AudioDeviceIOProcID?
         let status = AudioDeviceCreateIOProcIDWithBlock(&pid, dev.id, nil) { [weak self] _, _, _, outOutputData, _ in
             guard let self = self else { return }
+            self.micLastCallbackNs = monotonicNowNs()
             let bufList = UnsafeMutableAudioBufferListPointer(outOutputData)
             if bufList.count == 0 { return }
 
@@ -1537,6 +1537,7 @@ final class PortalStereoEngine {
         micOutputDeviceId = dev.id
         micOutputDeviceName = dev.name
         micIoProcId = validPid
+        micLastCallbackNs = monotonicNowNs()
         fputs("INFO: Stereo mic virtual output started on \(dev.name) (id=\(dev.id))\n", stderr)
         return true
     }
@@ -1549,6 +1550,7 @@ final class PortalStereoEngine {
         }
         micOutputDeviceId = 0
         micOutputDeviceName = ""
+        micLastCallbackNs = 0
     }
 
     func recordMicWavJSON(seconds: Double, outputPath: String) -> String {
@@ -1704,6 +1706,8 @@ final class PortalStereoEngine {
         let micPacketsR: UInt64
         let micAecL: Bool
         let micAecR: Bool
+        let micSilencedL: Bool
+        let micSilencedR: Bool
         let peers: [(id: String, ip: String, role: String, online: Bool, usb: Bool, vol: Int, maxVol: Int, syncUs: Int32, rttUs: Int32, dropPpm: Int32)]
     }
 
@@ -1752,6 +1756,8 @@ final class PortalStereoEngine {
             micPacketsR: micPacketsR,
             micAecL: micAecL,
             micAecR: micAecR,
+            micSilencedL: micSilencedL,
+            micSilencedR: micSilencedR,
             peers: peerList
         )
         stateLock.unlock()
@@ -1767,7 +1773,7 @@ final class PortalStereoEngine {
             """
         }.joined(separator: ",")
         return """
-        {"activeOutput":"\(s.activeOutputName)","portalOutputActive":\(s.isPortalOutputActive),"blackHoleCaptureReady":\(s.blackHoleCaptureReady),"blackHoleVolume":\(String(format: "%.3f", s.blackHoleVolume)),"blackHoleMuted":\(s.blackHoleMuted),"streaming":\(s.streaming),"targetLatencyMs":\(s.targetLatencyMs),"dualMono":\(s.dualMono),"studioDsp":\(s.studioDsp),"usbFormat":"Float32-Lossless","resampler":"8-tap-BlackmanHarris-Sinc","syncPortalButtons":\(s.syncPortalButtons),"syncedPortalVolume":\(s.syncedPortalVolume),"leftDeviceId":"\(s.leftDeviceId)","rightDeviceId":"\(s.rightDeviceId)","totalAudioPackets":\(s.totalPackets),"peakL":\(String(format: "%.4f", s.peakL)),"peakR":\(String(format: "%.4f", s.peakR)),"appliedGain":\(String(format: "%.2f", s.appliedGain)),"micEnabled":\(s.micEnabled),"micDevice":"\(s.micDeviceName)","micDeviceReady":\(s.micDeviceReady),"activeInput":"\(s.activeInputName)","portalInputActive":\(s.isPortalInputActive),"micStreamingL":\(s.micStreamingL),"micStreamingR":\(s.micStreamingR),"micPeakL":\(String(format: "%.4f", s.micPeakL)),"micPeakR":\(String(format: "%.4f", s.micPeakR)),"micPacketsL":\(s.micPacketsL),"micPacketsR":\(s.micPacketsR),"micAecL":\(s.micAecL),"micAecR":\(s.micAecR),"peers":[\(peersJson)]}
+        {"activeOutput":"\(s.activeOutputName)","portalOutputActive":\(s.isPortalOutputActive),"blackHoleCaptureReady":\(s.blackHoleCaptureReady),"blackHoleVolume":\(String(format: "%.3f", s.blackHoleVolume)),"blackHoleMuted":\(s.blackHoleMuted),"streaming":\(s.streaming),"targetLatencyMs":\(s.targetLatencyMs),"dualMono":\(s.dualMono),"studioDsp":\(s.studioDsp),"usbFormat":"Float32-Lossless","resampler":"8-tap-BlackmanHarris-Sinc","syncPortalButtons":\(s.syncPortalButtons),"syncedPortalVolume":\(s.syncedPortalVolume),"leftDeviceId":"\(s.leftDeviceId)","rightDeviceId":"\(s.rightDeviceId)","totalAudioPackets":\(s.totalPackets),"peakL":\(String(format: "%.4f", s.peakL)),"peakR":\(String(format: "%.4f", s.peakR)),"appliedGain":\(String(format: "%.2f", s.appliedGain)),"micEnabled":\(s.micEnabled),"micDevice":"\(s.micDeviceName)","micDeviceReady":\(s.micDeviceReady),"activeInput":"\(s.activeInputName)","portalInputActive":\(s.isPortalInputActive),"micStreamingL":\(s.micStreamingL),"micStreamingR":\(s.micStreamingR),"micPeakL":\(String(format: "%.4f", s.micPeakL)),"micPeakR":\(String(format: "%.4f", s.micPeakR)),"micPacketsL":\(s.micPacketsL),"micPacketsR":\(s.micPacketsR),"micAecL":\(s.micAecL),"micAecR":\(s.micAecR),"micSilencedL":\(s.micSilencedL),"micSilencedR":\(s.micSilencedR),"peers":[\(peersJson)]}
         """
     }
 
@@ -1777,12 +1783,187 @@ final class PortalStereoEngine {
         }
     }
 
+    // MARK: CoreAudio Recovery & Portal Mic Keepalive
+
+    private func registerCoreAudioListeners() {
+        let sysObj = AudioObjectID(kAudioObjectSystemObject)
+        let queue = DispatchQueue.global(qos: .utility)
+
+        var restartAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyServiceRestarted,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let restartBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            guard let self = self else { return }
+            fputs("WARN: coreaudiod restarted; scheduling BlackHole 2ch + virtual mic recovery\n", stderr)
+            self.stateLock.lock()
+            self.needsCoreAudioRecovery = true
+            self.blackHoleCaptureReady = false
+            self.stateLock.unlock()
+        }
+        if AudioObjectAddPropertyListenerBlock(sysObj, &restartAddr, queue, restartBlock) == noErr {
+            caRestartListenerBlock = restartBlock
+        }
+
+        var devicesAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let devicesBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            guard let self = self else { return }
+            self.stateLock.lock()
+            let bhNow = CoreAudioHelper.findBlackHole2ch() ?? 0
+            if bhNow != self.blackHoleId || !self.blackHoleCaptureReady {
+                self.needsCoreAudioRecovery = true
+            }
+            self.stateLock.unlock()
+        }
+        if AudioObjectAddPropertyListenerBlock(sysObj, &devicesAddr, queue, devicesBlock) == noErr {
+            caDevicesListenerBlock = devicesBlock
+        }
+    }
+
+    private func unregisterCoreAudioListeners() {
+        let sysObj = AudioObjectID(kAudioObjectSystemObject)
+        let queue = DispatchQueue.global(qos: .utility)
+        if let rb = caRestartListenerBlock {
+            var restartAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyServiceRestarted,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(sysObj, &restartAddr, queue, rb)
+            caRestartListenerBlock = nil
+        }
+        if let db = caDevicesListenerBlock {
+            var devicesAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyDevices,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(sysObj, &devicesAddr, queue, db)
+            caDevicesListenerBlock = nil
+        }
+    }
+
+    private func stopBlackHoleCapture() {
+        stateLock.lock()
+        blackHoleCaptureReady = false
+        blackHoleLastCallbackNs = 0
+        let pid = ioProcId
+        let devId = blackHoleId
+        ioProcId = nil
+        stateLock.unlock()
+        if let validPid = pid, devId != 0 {
+            AudioDeviceStop(devId, validPid)
+            AudioDeviceDestroyIOProcID(devId, validPid)
+        }
+    }
+
+    private func triggerAsyncBlackHoleCaptureStart() {
+        stateLock.lock()
+        if blackHoleCaptureStarting {
+            stateLock.unlock()
+            return
+        }
+        blackHoleCaptureStarting = true
+        stateLock.unlock()
+
+        let bhThread = Thread { [weak self] in
+            guard let self = self else { return }
+            let ok = self.startBlackHoleCapture()
+            self.stateLock.lock()
+            self.blackHoleCaptureReady = ok
+            self.blackHoleCaptureStarting = false
+            self.stateLock.unlock()
+            self.notifyUI()
+        }
+        bhThread.name = "pstr-bh-init"
+        bhThread.qualityOfService = .userInitiated
+        bhThread.start()
+    }
+
+    private func checkAndRecoverCoreAudio() {
+        let now = monotonicNowNs()
+        stateLock.lock()
+        let forced = needsCoreAudioRecovery
+        let bhReady = blackHoleCaptureReady
+        let bhStarting = blackHoleCaptureStarting
+        let curBhId = blackHoleId
+        let bhLastCb = blackHoleLastCallbackNs
+        let micOn = config.micEnabled ?? true
+        let curMicId = micOutputDeviceId
+        let micLastCb = micLastCallbackNs
+        if forced { needsCoreAudioRecovery = false }
+        stateLock.unlock()
+
+        // 1) Recover BlackHole 2ch speaker capture if missing, changed, restarted, or IOProc stalled (>4s)
+        let resolvedBh = CoreAudioHelper.findBlackHole2ch() ?? 0
+        let bhStalled = bhReady && bhLastCb > 0 && (now - bhLastCb) > 4_000_000_000
+        if resolvedBh != 0 && !bhStarting && (forced || !bhReady || resolvedBh != curBhId || bhStalled) {
+            fputs("INFO: Recovering BlackHole 2ch capture (resolved=\(resolvedBh), prev=\(curBhId), forced=\(forced), stalled=\(bhStalled))\n", stderr)
+            stopBlackHoleCapture()
+            blackHoleId = resolvedBh
+            CoreAudioHelper.ensureSampleRate(resolvedBh, rate: SAMPLE_RATE)
+            triggerAsyncBlackHoleCaptureStart()
+        }
+
+        // 2) Recover virtual mic output (BlackHole 16ch / Portal Stereo Mic) if missing, changed, restarted, or stalled (>4s)
+        if micOn {
+            let resolvedMic = CoreAudioHelper.findVirtualMicDevice(excluding: resolvedBh != 0 ? resolvedBh : curBhId)
+            let micStalled = curMicId != 0 && micLastCb > 0 && (now - micLastCb) > 4_000_000_000
+            if let rMic = resolvedMic, (forced || curMicId == 0 || rMic.id != curMicId || micStalled) {
+                fputs("INFO: Recovering virtual mic output on \(rMic.name) (resolved=\(rMic.id), prev=\(curMicId), forced=\(forced), stalled=\(micStalled))\n", stderr)
+                stopVirtualMicOutput()
+                if startVirtualMicOutput() { notifyUI() }
+            }
+        }
+    }
+
+    private func checkAndUnsilencePortalMics(adb: String) {
+        let now = monotonicNowNs()
+        stateLock.lock()
+        guard config.micEnabled ?? true else {
+            stateLock.unlock()
+            return
+        }
+        let sL = micSilencedL
+        let sR = micSilencedR
+        let rxL = (now - micLastRxLNs) < 3_000_000_000
+        let rxR = (now - micLastRxRNc) < 3_000_000_000
+        let leftId = config.leftDeviceId
+        let rightId = config.rightDeviceId
+        let tunnels = Array(usbTunnels.values)
+        stateLock.unlock()
+
+        for t in tunnels {
+            guard t.isConnected, let rid = t.remoteDeviceId else { continue }
+            let isSilenced = (rid == leftId && rxL && sL) || (rid == rightId && rxR && sR)
+            if !isSilenced { continue }
+
+            stateLock.lock()
+            let lastTry = lastUnsilenceAttemptNs[t.adbSerial] ?? 0
+            if (now - lastTry) < 15_000_000_000 {
+                stateLock.unlock()
+                continue
+            }
+            lastUnsilenceAttemptNs[t.adbSerial] = now
+            stateLock.unlock()
+
+            fputs("INFO: Portal \(t.adbSerial) (\(rid)) mic silenced by OS; triggering invisible MicKeepaliveActivity\n", stderr)
+            _ = runAdb(adb, ["-s", t.adbSerial, "shell", "am", "start", "-n", "app.portal.stereo/.MicKeepaliveActivity"])
+        }
+    }
+
     // MARK: CoreAudio Capture
 
     private func startBlackHoleCapture() -> Bool {
         var pid: AudioDeviceIOProcID?
         let status = AudioDeviceCreateIOProcIDWithBlock(&pid, blackHoleId, nil) { [weak self] _, inInputData, _, _, _ in
             guard let self = self else { return }
+            self.blackHoleLastCallbackNs = monotonicNowNs()
             let bufList = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inInputData))
             if bufList.count == 1 {
                 let b = bufList[0]
@@ -1810,9 +1991,12 @@ final class PortalStereoEngine {
         ioProcId = validPid
         let st2 = AudioDeviceStart(blackHoleId, validPid)
         guard st2 == noErr else {
+            AudioDeviceDestroyIOProcID(blackHoleId, validPid)
+            ioProcId = nil
             fputs("ERROR: Failed to start BlackHole capture: \(st2)\n", stderr)
             return false
         }
+        blackHoleLastCallbackNs = monotonicNowNs()
         return true
     }
 

@@ -4,6 +4,8 @@ import android.Manifest;
 import android.content.Context;
 import android.content.pm.PackageManager;
 import android.media.AudioFormat;
+import android.media.AudioManager;
+import android.media.AudioRecordingConfiguration;
 import android.media.AudioRecord;
 import android.media.MediaRecorder;
 import android.media.audiofx.AcousticEchoCanceler;
@@ -13,6 +15,7 @@ import android.util.Log;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -32,6 +35,7 @@ final class MicCapturer {
     static final int FLAG_AEC = 0x01;
     static final int FLAG_NS = 0x02;
     static final int FLAG_CLOCK_LOCKED = 0x04;
+    static final int FLAG_SILENCED = 0x08;
 
     interface PacketSink {
         boolean sendPacket(byte[] packet, int length);
@@ -44,6 +48,8 @@ final class MicCapturer {
     private volatile boolean active = false;
     private volatile boolean aecActive = false;
     private volatile boolean nsActive = false;
+    private volatile boolean silencedByOs = false;
+    private volatile int activeSessionId = -1;
     private volatile int activeSource = -1;
     private Thread captureThread;
     private PacketSink currentSink;
@@ -172,6 +178,32 @@ final class MicCapturer {
             ByteBuffer hdr = ByteBuffer.wrap(pkt, 0, HEADER_BYTES).order(ByteOrder.BIG_ENDIAN);
             short[] pcm = new short[BLOCK_FRAMES];
 
+            final int mySessionId = rec.getAudioSessionId();
+            activeSessionId = mySessionId;
+            silencedByOs = false;
+            final AudioManager am = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
+            final AudioManager.AudioRecordingCallback recCb = new AudioManager.AudioRecordingCallback() {
+                @Override
+                public void onRecordingConfigChanged(List<AudioRecordingConfiguration> configs) {
+                    if (configs == null) return;
+                    for (AudioRecordingConfiguration cfg : configs) {
+                        if (cfg.getClientAudioSessionId() == mySessionId) {
+                            boolean s = cfg.isClientSilenced();
+                            if (s != silencedByOs) {
+                                Log.i(TAG, "AudioRecordingCallback session=" + mySessionId + " silenced=" + s);
+                            }
+                            silencedByOs = s;
+                            return;
+                        }
+                    }
+                }
+            };
+            if (am != null) {
+                try {
+                    am.registerAudioRecordingCallback(recCb, null);
+                } catch (Throwable ignored) {}
+            }
+
             try {
                 rec.startRecording();
                 if (rec.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING) {
@@ -207,7 +239,8 @@ final class MicCapturer {
                     long captureMacNs = locked ? clockSync.nowMacNs() : 0L;
                     int flags = (aecActive ? FLAG_AEC : 0)
                             | (nsActive ? FLAG_NS : 0)
-                            | (locked ? FLAG_CLOCK_LOCKED : 0);
+                            | (locked ? FLAG_CLOCK_LOCKED : 0)
+                            | (silencedByOs ? FLAG_SILENCED : 0);
 
                     hdr.clear();
                     hdr.putInt(StereoService.MAGIC);
@@ -233,6 +266,11 @@ final class MicCapturer {
             } catch (Throwable t) {
                 if (active) Log.w(TAG, "Mic capture loop error: " + t.getMessage());
             } finally {
+                if (am != null) {
+                    try { am.unregisterAudioRecordingCallback(recCb); } catch (Throwable ignored) {}
+                }
+                activeSessionId = -1;
+                silencedByOs = false;
                 try { rec.stop(); } catch (Throwable ignored) {}
                 if (aec != null) { try { aec.release(); } catch (Throwable ignored) {} }
                 if (ns != null) { try { ns.release(); } catch (Throwable ignored) {} }
