@@ -9,6 +9,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
+import android.content.pm.ServiceInfo;
 import android.media.AudioManager;
 import android.net.wifi.WifiManager;
 import android.os.Build;
@@ -55,11 +56,15 @@ public final class StereoService extends Service {
     static final byte TYPE_CONFIG = 0x06;
     static final byte TYPE_VOL_EVENT = 0x07;
     static final byte TYPE_AUDIO_FEC16 = 0x08;  // Normalized Int16 primary block + optional staggered redundant block
+    static final byte TYPE_MIC_AUDIO = 0x09;    // 48 kHz mono Int16 LE mic block from Portal -> Mac over USB TCP
 
     private final ClockSync clockSync = new ClockSync();
     private SyncAudioPlayer.ClockProvider macClockProvider;
     private SyncAudioPlayer.ClockProvider peerClockProvider;
     private SyncAudioPlayer player;
+    private MicCapturer micCapturer;
+    private volatile MicCapturer.PacketSink activeTcpMicSink = null;
+    private volatile boolean micEnabled = true;
     private PeerRelay peerRelay;
     private volatile long lastMacAudioMs = 0;
     private AudioManager audioManager;
@@ -95,6 +100,7 @@ public final class StereoService extends Service {
         audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
         macClockProvider = SyncAudioPlayer.wrapClockSync(clockSync);
         player = new SyncAudioPlayer(clockSync);
+        micCapturer = new MicCapturer(this, clockSync);
 
         peerRelay = new PeerRelay(this, new PeerRelay.Callbacks() {
             @Override
@@ -226,7 +232,11 @@ public final class StereoService extends Service {
                 .setSmallIcon(android.R.drawable.ic_lock_silent_mode_off)
                 .setOngoing(true)
                 .build();
-        startForeground(1042, n);
+        if (Build.VERSION.SDK_INT >= 29) {
+            startForeground(1042, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MANIFEST);
+        } else {
+            startForeground(1042, n);
+        }
     }
 
     private void acquireLocks() {
@@ -412,6 +422,22 @@ public final class StereoService extends Service {
             usbSyncThread.setDaemon(true);
             usbSyncThread.start();
 
+            final MicCapturer.PacketSink tcpMicSink = (packet, length) -> {
+                if (!running || !connAlive[0] || s.isClosed()) return false;
+                try {
+                    synchronized (outLock) {
+                        out.writeInt(length);
+                        out.write(packet, 0, length);
+                        out.flush();
+                    }
+                    return true;
+                } catch (Throwable ignored) {
+                    return false;
+                }
+            };
+            activeTcpMicSink = tcpMicSink;
+            updateMicCaptureState();
+
             byte[] pktBuf = new byte[2048];
             while (running && !s.isClosed()) {
                 int len = in.readInt();
@@ -425,6 +451,8 @@ public final class StereoService extends Service {
             if (running) Log.i(TAG, "USB TCP tunnel closed: " + t.getMessage());
         } finally {
             usbTcpConnected = false;
+            activeTcpMicSink = null;
+            if (micCapturer != null) micCapturer.stop();
         }
     }
 
@@ -561,6 +589,11 @@ public final class StereoService extends Service {
                 int cfgSeq = bb.getInt();
                 if (role != 0) assignedRole = role;
                 syncPortalButtons = (flags & 0x01) != 0;
+                boolean newMicEnabled = (flags & 0x02) != 0;
+                if (newMicEnabled != micEnabled) {
+                    micEnabled = newMicEnabled;
+                    updateMicCaptureState();
+                }
                 if (cfgSeq != lastAppliedConfigSeq) {
                     lastAppliedConfigSeq = cfgSeq;
                     if (setVol >= 0) {
@@ -609,6 +642,20 @@ public final class StereoService extends Service {
             } catch (InterruptedException ignored) {
             } catch (Throwable t) {
                 Log.w(TAG, "controlLoop warn: " + t.getMessage());
+            }
+        }
+    }
+
+    private synchronized void updateMicCaptureState() {
+        if (micCapturer == null) return;
+        MicCapturer.PacketSink sink = activeTcpMicSink;
+        if (usbTcpConnected && micEnabled && sink != null) {
+            if (!micCapturer.isActive()) {
+                micCapturer.start(sink);
+            }
+        } else {
+            if (micCapturer.isActive()) {
+                micCapturer.stop();
             }
         }
     }

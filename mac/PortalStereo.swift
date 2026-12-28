@@ -23,6 +23,7 @@ let TYPE_AUDIO: UInt8 = 0x05
 let TYPE_CONFIG: UInt8 = 0x06
 let TYPE_VOL_EVENT: UInt8 = 0x07
 let TYPE_AUDIO_FEC16: UInt8 = 0x08
+let TYPE_MIC_AUDIO: UInt8 = 0x09
 
 let ROLE_UNASSIGNED: UInt8 = 0
 let ROLE_LEFT: UInt8 = 1
@@ -111,6 +112,7 @@ struct PortalStereoConfig: Codable {
     var syncedPortalVolume: Int
     var knownPeerIps: [String]?
     var studioDspEnabled: Bool?
+    var micEnabled: Bool?
 
     static let defaultConfig = PortalStereoConfig(
         leftDeviceId: "",
@@ -120,7 +122,8 @@ struct PortalStereoConfig: Codable {
         dualMono: false,
         syncedPortalVolume: -1,
         knownPeerIps: [],
-        studioDspEnabled: true
+        studioDspEnabled: true,
+        micEnabled: true
     )
 
     static var configURL: URL {
@@ -250,6 +253,111 @@ final class StereoRingBuffer {
     }
 }
 
+// MARK: - Drift-Compensated Mono Mic Ring Buffer (Per-Portal Mic Channel)
+
+final class MonoMicRing {
+    private let lock = NSLock()
+    private let capacity: Int
+    private let mask: Int
+    private let targetFill: Int
+    private let maxFill: Int
+    private var buf: [Float32]
+    private var readIdx: Int = 0
+    private var writeIdx: Int = 0
+    private var readFrac: Double = 0.0
+    private var lastSample: Float32 = 0.0
+
+    init(capacity: Int = 16384, targetFill: Int = 1440, maxFill: Int = 2880) {
+        self.capacity = capacity
+        self.mask = capacity - 1
+        self.targetFill = targetFill
+        self.maxFill = maxFill
+        self.buf = [Float32](repeating: 0, count: capacity)
+    }
+
+    func clear() {
+        lock.lock()
+        readIdx = 0
+        writeIdx = 0
+        readFrac = 0.0
+        lastSample = 0.0
+        lock.unlock()
+    }
+
+    func pushInt16LE(_ src: UnsafePointer<UInt8>, frames: Int) -> Float32 {
+        var peak: Float32 = 0
+        lock.lock()
+        var w = writeIdx
+        for i in 0..<frames {
+            let lo = UInt16(src[i * 2])
+            let hi = UInt16(src[i * 2 + 1]) << 8
+            let s16 = Int16(bitPattern: lo | hi)
+            let v = Float32(s16) * (1.0 / 32768.0)
+            let a = abs(v)
+            if a > peak { peak = a }
+            buf[w & mask] = v
+            w &+= 1
+        }
+        writeIdx = w
+        let avail = writeIdx &- readIdx
+        if avail > maxFill {
+            readIdx = writeIdx &- targetFill
+            readFrac = 0.0
+        }
+        lock.unlock()
+        return peak
+    }
+
+    @discardableResult
+    func popResampled(dst: UnsafeMutablePointer<Float32>, frames: Int) -> Bool {
+        lock.lock()
+        let avail = writeIdx &- readIdx
+        if avail < 4 {
+            var s = lastSample
+            for i in 0..<frames {
+                s *= 0.96
+                dst[i] = s
+            }
+            lastSample = s
+            lock.unlock()
+            return false
+        }
+
+        // Gentle proportional rate servo (+-2000 ppm max) to absorb Portal-vs-Mac crystal drift
+        let err = Double(avail - targetFill)
+        let rate = max(0.998, min(1.002, 1.0 + (err / SAMPLE_RATE) * 0.05))
+        var r = readIdx
+        var frac = readFrac
+        let w = writeIdx
+        var last = lastSample
+
+        for i in 0..<frames {
+            let rem = w &- r
+            if rem < 2 {
+                last *= 0.96
+                dst[i] = last
+                continue
+            }
+            let s0 = buf[r & mask]
+            let s1 = buf[(r &+ 1) & mask]
+            let sample = s0 + Float32(frac) * (s1 - s0)
+            dst[i] = sample
+            last = sample
+            frac += rate
+            let step = Int(frac)
+            if step > 0 {
+                r &+= step
+                frac -= Double(step)
+            }
+        }
+        readIdx = r
+        readFrac = frac
+        lastSample = last
+        lock.unlock()
+        return true
+    }
+}
+
 // MARK: - USB TCP Tunnel (Zero-Loss Primary Transport via ADB Forward)
 
 final class UsbTcpTunnel {
@@ -257,6 +365,7 @@ final class UsbTcpTunnel {
     let localPort: UInt16
     var remoteDeviceId: String?
     var onRemoteDeviceId: ((String) -> Void)?
+    var onMicAudio: ((String, UnsafePointer<UInt8>, Int, Int64, UInt8) -> Void)?
     private let sendLock = NSLock()
     private var fd: Int32 = -1
     private var alive = false
@@ -361,7 +470,7 @@ final class UsbTcpTunnel {
 
     private func recvLoop(sock: Int32) {
         var hdr = [UInt8](repeating: 0, count: 4)
-        var body = [UInt8](repeating: 0, count: 128)
+        var body = [UInt8](repeating: 0, count: 2048)
         var rep = [UInt8](repeating: 0, count: 36)
 
         while true {
@@ -396,6 +505,15 @@ final class UsbTcpTunnel {
                     writeBE64(base, 24, t3)
                     writeBE32(base, 32, seq)
                     _ = sendPacket(base, length: 36)
+                }
+            } else if body[4] == TYPE_MIC_AUDIO && plen >= 24 {
+                let flags = body[5]
+                let fc = Int(body.withUnsafeBufferPointer { readBE16($0.baseAddress!, 6) })
+                let captureMacNs = body.withUnsafeBufferPointer { readBE64($0.baseAddress!, 8) }
+                if fc > 0 && plen >= 24 + fc * 2, let rid = remoteDeviceId {
+                    body.withUnsafeBufferPointer { p in
+                        onMicAudio?(rid, p.baseAddress!.advanced(by: 24), fc, captureMacNs, flags)
+                    }
                 }
             }
         }
@@ -711,6 +829,7 @@ struct AudioDeviceInfo {
     let name: String
     let uid: String
     let hasOutput: Bool
+    let hasInput: Bool
 }
 
 enum CoreAudioHelper {
@@ -739,7 +858,14 @@ enum CoreAudioHelper {
                 mElement: kAudioObjectPropertyElementMain
             )
             AudioObjectGetPropertyDataSize(id, &streamAddr, 0, nil, &streamSize)
-            return AudioDeviceInfo(id: id, name: name, uid: uid, hasOutput: streamSize > 0)
+            var inStreamSize: UInt32 = 0
+            var inStreamAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyStreams,
+                mScope: kAudioObjectPropertyScopeInput,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectGetPropertyDataSize(id, &inStreamAddr, 0, nil, &inStreamSize)
+            return AudioDeviceInfo(id: id, name: name, uid: uid, hasOutput: streamSize > 0, hasInput: inStreamSize > 0)
         }
     }
 
@@ -758,6 +884,44 @@ enum CoreAudioHelper {
 
     static func findBlackHole2ch() -> AudioDeviceID? {
         return allDevices().first(where: { $0.uid == "BlackHole2ch_UID" || $0.name == "BlackHole 2ch" })?.id
+    }
+
+    static func findVirtualMicDevice(excluding speakerDevId: AudioDeviceID) -> AudioDeviceInfo? {
+        let candidates = allDevices().filter {
+            $0.hasOutput && $0.hasInput && $0.id != speakerDevId &&
+            $0.uid != "BlackHole2ch_UID" && $0.name != "BlackHole 2ch"
+        }
+        if let custom = candidates.first(where: { $0.uid == "PortalStereoMic_UID" || $0.name == "Portal Stereo Mic" }) {
+            return custom
+        }
+        if let bh16 = candidates.first(where: { $0.uid == "BlackHole16ch_UID" || $0.name == "BlackHole 16ch" }) {
+            return bh16
+        }
+        return candidates.first(where: { $0.name.localizedCaseInsensitiveContains("BlackHole") })
+    }
+
+    static func getDefaultInputDevice() -> AudioDeviceID {
+        var dev: AudioDeviceID = 0
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &dev)
+        return dev
+    }
+
+    @discardableResult
+    static func setDefaultInputDevice(_ dev: AudioDeviceID) -> Bool {
+        var id = dev
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let st = AudioObjectSetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, UInt32(MemoryLayout<AudioDeviceID>.size), &id)
+        return st == noErr
     }
 
     static func getDefaultOutputDevice() -> AudioDeviceID {
@@ -853,7 +1017,29 @@ final class PortalStereoEngine {
     private let ring = StereoRingBuffer(capacity: 65536)
     private var blackHoleId: AudioDeviceID = 0
     private var ioProcId: AudioDeviceIOProcID?
+    private var blackHoleCaptureReady = false
     private var previousOutputId: AudioDeviceID = 0
+
+    // Stereo Mic (Portal L/R mics -> Mac virtual input device)
+    private let micLeftRing = MonoMicRing()
+    private let micRightRing = MonoMicRing()
+    private var micOutputDeviceId: AudioDeviceID = 0
+    private var micOutputDeviceName: String = ""
+    private var micIoProcId: AudioDeviceIOProcID?
+    private var micScratchL = [Float32](repeating: 0, count: 4096)
+    private var micScratchR = [Float32](repeating: 0, count: 4096)
+    private var micPacketsL: UInt64 = 0
+    private var micPacketsR: UInt64 = 0
+    private var micPeakL: Float32 = 0
+    private var micPeakR: Float32 = 0
+    private var micLastRxLNs: Int64 = 0
+    private var micLastRxRNc: Int64 = 0
+    private var micAecL: Bool = false
+    private var micAecR: Bool = false
+    private let wavTapLock = NSLock()
+    private var wavTapActive: Bool = false
+    private var wavTapSamples: [Int16] = []
+    private var wavTapTargetFrames: Int = 0
 
     private var udpFd: Int32 = -1
     private var httpFd: Int32 = -1
@@ -889,7 +1075,22 @@ final class PortalStereoEngine {
         setupHttpSocket()
 
         running = true
-        guard startBlackHoleCapture() else { return false }
+        _ = startVirtualMicOutput()
+
+        // Start BlackHole 2ch input capture off the main thread so a macOS TCC Microphone
+        // permission prompt (after rebuilding an ad-hoc signed binary) never blocks the menu bar,
+        // HTTP API, USB tunnels, or Portal stereo mic reception.
+        let bhThread = Thread { [weak self] in
+            guard let self = self else { return }
+            let ok = self.startBlackHoleCapture()
+            self.stateLock.lock()
+            self.blackHoleCaptureReady = ok
+            self.stateLock.unlock()
+            self.notifyUI()
+        }
+        bhThread.name = "pstr-bh-init"
+        bhThread.qualityOfService = .userInitiated
+        bhThread.start()
 
         let recvThread = Thread { [weak self] in self?.udpRecvLoop() }
         recvThread.name = "pstr-udp-recv"
@@ -923,11 +1124,13 @@ final class PortalStereoEngine {
 
     func stop() {
         running = false
+        blackHoleCaptureReady = false
         if let pid = ioProcId, blackHoleId != 0 {
             AudioDeviceStop(blackHoleId, pid)
             AudioDeviceDestroyIOProcID(blackHoleId, pid)
             ioProcId = nil
         }
+        stopVirtualMicOutput()
         stateLock.lock()
         let tunnels = Array(usbTunnels.values)
         usbTunnels.removeAll()
@@ -1027,6 +1230,9 @@ final class PortalStereoEngine {
                             self.stateLock.unlock()
                             self.notifyUI()
                         }
+                        nt.onMicAudio = { [weak self] rid, pcmPtr, fc, captureMacNs, flags in
+                            self?.handleMicAudio(deviceId: rid, pcmPtr: pcmPtr, frameCount: fc, captureMacNs: captureMacNs, flags: flags)
+                        }
                         usbTunnels[serial] = nt
                     }
                     let tunnel = usbTunnels[serial]!
@@ -1043,6 +1249,9 @@ final class PortalStereoEngine {
                         }
                     }
                 }
+            }
+            if micOutputDeviceId == 0 && (config.micEnabled ?? true) {
+                if startVirtualMicOutput() { notifyUI() }
             }
             Thread.sleep(forTimeInterval: 2.0)
         }
@@ -1167,6 +1376,295 @@ final class PortalStereoEngine {
         notifyUI()
     }
 
+    func setMicEnabled(_ enabled: Bool) {
+        stateLock.lock()
+        config.micEnabled = enabled
+        config.save()
+        configSeq &+= 1
+        let seq = configSeq
+        let snapPeers = Array(peers.values)
+        let cfg = config
+        if !enabled {
+            micPeakL = 0
+            micPeakR = 0
+        }
+        stateLock.unlock()
+        if !enabled {
+            micLeftRing.clear()
+            micRightRing.clear()
+        }
+        for p in snapPeers {
+            sendConfigPacket(to: p, role: p.role, setVolume: -1, cfg: cfg, seq: seq)
+        }
+        notifyUI()
+    }
+
+    @discardableResult
+    func selectPortalMicInput() -> Bool {
+        if micOutputDeviceId == 0 {
+            _ = startVirtualMicOutput()
+        }
+        guard micOutputDeviceId != 0 else { return false }
+        let ok = CoreAudioHelper.setDefaultInputDevice(micOutputDeviceId)
+        notifyUI()
+        return ok
+    }
+
+    private func handleMicAudio(deviceId: String, pcmPtr: UnsafePointer<UInt8>, frameCount: Int, captureMacNs: Int64, flags: UInt8) {
+        stateLock.lock()
+        guard config.micEnabled ?? true else {
+            stateLock.unlock()
+            return
+        }
+        let role: UInt8
+        if let p = peers[deviceId] {
+            role = p.role
+        } else {
+            role = computeRoleLocked(deviceId: deviceId)
+        }
+        stateLock.unlock()
+
+        let now = monotonicNowNs()
+        let aecOn = (flags & 0x01) != 0
+        if role == ROLE_LEFT {
+            let peak = micLeftRing.pushInt16LE(pcmPtr, frames: frameCount)
+            stateLock.lock()
+            micPacketsL &+= 1
+            micPeakL = max(peak, micPeakL * 0.85)
+            micLastRxLNs = now
+            micAecL = aecOn
+            stateLock.unlock()
+        } else if role == ROLE_RIGHT {
+            let peak = micRightRing.pushInt16LE(pcmPtr, frames: frameCount)
+            stateLock.lock()
+            micPacketsR &+= 1
+            micPeakR = max(peak, micPeakR * 0.85)
+            micLastRxRNc = now
+            micAecR = aecOn
+            stateLock.unlock()
+        }
+    }
+
+    @discardableResult
+    private func startVirtualMicOutput() -> Bool {
+        if micIoProcId != nil && micOutputDeviceId != 0 { return true }
+        guard let dev = CoreAudioHelper.findVirtualMicDevice(excluding: blackHoleId) else {
+            return false
+        }
+        CoreAudioHelper.ensureSampleRate(dev.id, rate: SAMPLE_RATE)
+
+        var pid: AudioDeviceIOProcID?
+        let status = AudioDeviceCreateIOProcIDWithBlock(&pid, dev.id, nil) { [weak self] _, _, _, outOutputData, _ in
+            guard let self = self else { return }
+            let bufList = UnsafeMutableAudioBufferListPointer(outOutputData)
+            if bufList.count == 0 { return }
+
+            let frames: Int
+            if bufList.count == 1 {
+                let b = bufList[0]
+                let ch = max(1, Int(b.mNumberChannels))
+                frames = min(self.micScratchL.count, Int(b.mDataByteSize) / (MemoryLayout<Float32>.size * ch))
+            } else {
+                let b0 = bufList[0]
+                frames = min(self.micScratchL.count, Int(b0.mDataByteSize) / MemoryLayout<Float32>.size)
+            }
+            if frames <= 0 { return }
+
+            self.micScratchL.withUnsafeMutableBufferPointer { lBuf in
+                self.micScratchR.withUnsafeMutableBufferPointer { rBuf in
+                    let lPtr = lBuf.baseAddress!
+                    let rPtr = rBuf.baseAddress!
+                    _ = self.micLeftRing.popResampled(dst: lPtr, frames: frames)
+                    _ = self.micRightRing.popResampled(dst: rPtr, frames: frames)
+
+                    if bufList.count == 1 {
+                        let b = bufList[0]
+                        guard let raw = b.mData else { return }
+                        let ch = max(1, Int(b.mNumberChannels))
+                        let out = raw.assumingMemoryBound(to: Float32.self)
+                        for i in 0..<frames {
+                            let base = i * ch
+                            out[base] = lPtr[i]
+                            if ch >= 2 { out[base + 1] = rPtr[i] }
+                            if ch > 2 {
+                                for c in 2..<ch { out[base + c] = 0.0 }
+                            }
+                        }
+                    } else {
+                        if let raw0 = bufList[0].mData {
+                            memcpy(raw0, lPtr, frames * MemoryLayout<Float32>.size)
+                        }
+                        if bufList.count >= 2, let raw1 = bufList[1].mData {
+                            memcpy(raw1, rPtr, frames * MemoryLayout<Float32>.size)
+                        }
+                        if bufList.count > 2 {
+                            for idx in 2..<bufList.count {
+                                if let raw = bufList[idx].mData {
+                                    memset(raw, 0, Int(bufList[idx].mDataByteSize))
+                                }
+                            }
+                        }
+                    }
+
+                    if self.wavTapLock.try() {
+                        if self.wavTapActive {
+                            for i in 0..<frames {
+                                if self.wavTapSamples.count / 2 >= self.wavTapTargetFrames {
+                                    self.wavTapActive = false
+                                    break
+                                }
+                                let sL = Int16(max(-32768.0, min(32767.0, Double(lPtr[i]) * 32767.0)))
+                                let sR = Int16(max(-32768.0, min(32767.0, Double(rPtr[i]) * 32767.0)))
+                                self.wavTapSamples.append(sL)
+                                self.wavTapSamples.append(sR)
+                            }
+                        }
+                        self.wavTapLock.unlock()
+                    }
+                }
+            }
+        }
+        guard status == noErr, let validPid = pid else {
+            fputs("WARN: Failed to create virtual mic IOProc on \(dev.name): \(status)\n", stderr)
+            return false
+        }
+        let st2 = AudioDeviceStart(dev.id, validPid)
+        guard st2 == noErr else {
+            AudioDeviceDestroyIOProcID(dev.id, validPid)
+            fputs("WARN: Failed to start virtual mic IOProc on \(dev.name): \(st2)\n", stderr)
+            return false
+        }
+        micOutputDeviceId = dev.id
+        micOutputDeviceName = dev.name
+        micIoProcId = validPid
+        fputs("INFO: Stereo mic virtual output started on \(dev.name) (id=\(dev.id))\n", stderr)
+        return true
+    }
+
+    private func stopVirtualMicOutput() {
+        if let pid = micIoProcId, micOutputDeviceId != 0 {
+            AudioDeviceStop(micOutputDeviceId, pid)
+            AudioDeviceDestroyIOProcID(micOutputDeviceId, pid)
+            micIoProcId = nil
+        }
+        micOutputDeviceId = 0
+        micOutputDeviceName = ""
+    }
+
+    func recordMicWavJSON(seconds: Double, outputPath: String) -> String {
+        let clampedSec = max(0.5, min(30.0, seconds))
+        let totalFrames = Int(clampedSec * SAMPLE_RATE)
+        var interleaved = [Int16]()
+        interleaved.reserveCapacity(totalFrames * 2)
+
+        if micIoProcId != nil && micOutputDeviceId != 0 {
+            wavTapLock.lock()
+            wavTapSamples.removeAll(keepingCapacity: true)
+            wavTapSamples.reserveCapacity(totalFrames * 2)
+            wavTapTargetFrames = totalFrames
+            wavTapActive = true
+            wavTapLock.unlock()
+
+            let deadline = monotonicNowNs() + Int64((clampedSec + 1.5) * 1_000_000_000.0)
+            while monotonicNowNs() < deadline {
+                wavTapLock.lock()
+                let done = !wavTapActive || (wavTapSamples.count / 2) >= totalFrames
+                wavTapLock.unlock()
+                if done { break }
+                Thread.sleep(forTimeInterval: 0.02)
+            }
+            wavTapLock.lock()
+            wavTapActive = false
+            interleaved = wavTapSamples
+            wavTapSamples.removeAll(keepingCapacity: false)
+            wavTapLock.unlock()
+        } else {
+            var tmpL = [Float32](repeating: 0, count: BLOCK_FRAMES)
+            var tmpR = [Float32](repeating: 0, count: BLOCK_FRAMES)
+            let blocks = (totalFrames + BLOCK_FRAMES - 1) / BLOCK_FRAMES
+            let startNs = monotonicNowNs()
+            for b in 0..<blocks {
+                let targetNs = startNs + Int64(b + 1) * Int64(BLOCK_FRAMES) * 1_000_000_000 / Int64(SAMPLE_RATE)
+                let remNs = targetNs - monotonicNowNs()
+                if remNs > 500_000 {
+                    Thread.sleep(forTimeInterval: Double(remNs) / 1_000_000_000.0)
+                }
+                tmpL.withUnsafeMutableBufferPointer { lBuf in
+                    tmpR.withUnsafeMutableBufferPointer { rBuf in
+                        _ = micLeftRing.popResampled(dst: lBuf.baseAddress!, frames: BLOCK_FRAMES)
+                        _ = micRightRing.popResampled(dst: rBuf.baseAddress!, frames: BLOCK_FRAMES)
+                        for i in 0..<BLOCK_FRAMES {
+                            if interleaved.count / 2 >= totalFrames { break }
+                            let sL = Int16(max(-32768.0, min(32767.0, Double(lBuf[i]) * 32767.0)))
+                            let sR = Int16(max(-32768.0, min(32767.0, Double(rBuf[i]) * 32767.0)))
+                            interleaved.append(sL)
+                            interleaved.append(sR)
+                        }
+                    }
+                }
+            }
+        }
+
+        let capturedFrames = interleaved.count / 2
+        var sumSqL: Double = 0
+        var sumSqR: Double = 0
+        var peakL: Double = 0
+        var peakR: Double = 0
+        var nonZeroL: Int = 0
+        var nonZeroR: Int = 0
+        for i in 0..<capturedFrames {
+            let l = Double(interleaved[i * 2]) / 32768.0
+            let r = Double(interleaved[i * 2 + 1]) / 32768.0
+            sumSqL += l * l
+            sumSqR += r * r
+            if abs(l) > peakL { peakL = abs(l) }
+            if abs(r) > peakR { peakR = abs(r) }
+            if interleaved[i * 2] != 0 { nonZeroL += 1 }
+            if interleaved[i * 2 + 1] != 0 { nonZeroR += 1 }
+        }
+        let rmsL = capturedFrames > 0 ? sqrt(sumSqL / Double(capturedFrames)) : 0
+        let rmsR = capturedFrames > 0 ? sqrt(sumSqR / Double(capturedFrames)) : 0
+        let rmsDbL = rmsL > 1e-9 ? 20.0 * log10(rmsL) : -120.0
+        let rmsDbR = rmsR > 1e-9 ? 20.0 * log10(rmsR) : -120.0
+        let peakDbL = peakL > 1e-9 ? 20.0 * log10(peakL) : -120.0
+        let peakDbR = peakR > 1e-9 ? 20.0 * log10(peakR) : -120.0
+
+        // Write 48 kHz 16-bit stereo PCM WAV
+        let dataBytes = UInt32(capturedFrames * 4)
+        var wav = Data(capacity: 44 + Int(dataBytes))
+        func appendLE16(_ v: UInt16) { var x = v.littleEndian; withUnsafeBytes(of: &x) { wav.append(contentsOf: $0) } }
+        func appendLE32(_ v: UInt32) { var x = v.littleEndian; withUnsafeBytes(of: &x) { wav.append(contentsOf: $0) } }
+        wav.append("RIFF".data(using: .ascii)!)
+        appendLE32(36 + dataBytes)
+        wav.append("WAVE".data(using: .ascii)!)
+        wav.append("fmt ".data(using: .ascii)!)
+        appendLE32(16)
+        appendLE16(1)
+        appendLE16(2)
+        appendLE32(UInt32(SAMPLE_RATE))
+        appendLE32(UInt32(SAMPLE_RATE) * 4)
+        appendLE16(4)
+        appendLE16(16)
+        wav.append("data".data(using: .ascii)!)
+        appendLE32(dataBytes)
+        interleaved.withUnsafeBufferPointer { ptr in
+            for i in 0..<ptr.count {
+                appendLE16(UInt16(bitPattern: ptr[i]))
+            }
+        }
+
+        let safePath = outputPath.isEmpty ? "/tmp/portal-mic-test.wav" : outputPath
+        var writeOk = false
+        do {
+            try wav.write(to: URL(fileURLWithPath: safePath), options: .atomic)
+            writeOk = true
+        } catch {
+            writeOk = false
+        }
+
+        return "{\"ok\":\(writeOk),\"path\":\"\(safePath)\",\"seconds\":\(String(format: "%.2f", Double(capturedFrames) / SAMPLE_RATE)),\"frames\":\(capturedFrames),\"sampleRate\":\(Int(SAMPLE_RATE)),\"rmsDbfsL\":\(String(format: "%.2f", rmsDbL)),\"rmsDbfsR\":\(String(format: "%.2f", rmsDbR)),\"peakDbfsL\":\(String(format: "%.2f", peakDbL)),\"peakDbfsR\":\(String(format: "%.2f", peakDbR)),\"nonZeroL\":\(nonZeroL),\"nonZeroR\":\(nonZeroR)}"
+    }
+
     func triggerTestChime() {
         stateLock.lock()
         testChimeTotalFrames = Int(2.4 * SAMPLE_RATE)
@@ -1178,6 +1676,7 @@ final class PortalStereoEngine {
     struct StatusSnapshot {
         let activeOutputName: String
         let isPortalOutputActive: Bool
+        let blackHoleCaptureReady: Bool
         let blackHoleVolume: Float32
         let blackHoleMuted: Bool
         let streaming: Bool
@@ -1192,13 +1691,29 @@ final class PortalStereoEngine {
         let peakL: Float32
         let peakR: Float32
         let appliedGain: Float32
+        let micEnabled: Bool
+        let micDeviceName: String
+        let micDeviceReady: Bool
+        let activeInputName: String
+        let isPortalInputActive: Bool
+        let micStreamingL: Bool
+        let micStreamingR: Bool
+        let micPeakL: Float32
+        let micPeakR: Float32
+        let micPacketsL: UInt64
+        let micPacketsR: UInt64
+        let micAecL: Bool
+        let micAecR: Bool
         let peers: [(id: String, ip: String, role: String, online: Bool, usb: Bool, vol: Int, maxVol: Int, syncUs: Int32, rttUs: Int32, dropPpm: Int32)]
     }
 
     func snapshot() -> StatusSnapshot {
         let curOut = CoreAudioHelper.getDefaultOutputDevice()
         let outName = CoreAudioHelper.getStringProperty(curOut, selector: kAudioDevicePropertyDeviceNameCFString) ?? "Unknown"
+        let curIn = CoreAudioHelper.getDefaultInputDevice()
+        let inName = CoreAudioHelper.getStringProperty(curIn, selector: kAudioDevicePropertyDeviceNameCFString) ?? "Unknown"
         let (bhVol, bhMute) = CoreAudioHelper.getVolumeAndMute(blackHoleId)
+        let nowNs = monotonicNowNs()
 
         stateLock.lock()
         let peerList = peers.values.sorted(by: { $0.role < $1.role }).map { p in
@@ -1209,6 +1724,7 @@ final class PortalStereoEngine {
         let snap = StatusSnapshot(
             activeOutputName: outName,
             isPortalOutputActive: curOut == blackHoleId,
+            blackHoleCaptureReady: blackHoleCaptureReady,
             blackHoleVolume: bhVol,
             blackHoleMuted: bhMute,
             streaming: isStreamingAudio,
@@ -1223,6 +1739,19 @@ final class PortalStereoEngine {
             peakL: lastPeakL,
             peakR: lastPeakR,
             appliedGain: lastAppliedGain,
+            micEnabled: config.micEnabled ?? true,
+            micDeviceName: micOutputDeviceName.isEmpty ? "none" : micOutputDeviceName,
+            micDeviceReady: micOutputDeviceId != 0 && micIoProcId != nil,
+            activeInputName: inName,
+            isPortalInputActive: micOutputDeviceId != 0 && curIn == micOutputDeviceId,
+            micStreamingL: (nowNs - micLastRxLNs) < 2_000_000_000,
+            micStreamingR: (nowNs - micLastRxRNc) < 2_000_000_000,
+            micPeakL: micPeakL,
+            micPeakR: micPeakR,
+            micPacketsL: micPacketsL,
+            micPacketsR: micPacketsR,
+            micAecL: micAecL,
+            micAecR: micAecR,
             peers: peerList
         )
         stateLock.unlock()
@@ -1238,7 +1767,7 @@ final class PortalStereoEngine {
             """
         }.joined(separator: ",")
         return """
-        {"activeOutput":"\(s.activeOutputName)","portalOutputActive":\(s.isPortalOutputActive),"blackHoleVolume":\(String(format: "%.3f", s.blackHoleVolume)),"blackHoleMuted":\(s.blackHoleMuted),"streaming":\(s.streaming),"targetLatencyMs":\(s.targetLatencyMs),"dualMono":\(s.dualMono),"studioDsp":\(s.studioDsp),"usbFormat":"Float32-Lossless","resampler":"8-tap-BlackmanHarris-Sinc","syncPortalButtons":\(s.syncPortalButtons),"syncedPortalVolume":\(s.syncedPortalVolume),"leftDeviceId":"\(s.leftDeviceId)","rightDeviceId":"\(s.rightDeviceId)","totalAudioPackets":\(s.totalPackets),"peakL":\(String(format: "%.4f", s.peakL)),"peakR":\(String(format: "%.4f", s.peakR)),"appliedGain":\(String(format: "%.2f", s.appliedGain)),"peers":[\(peersJson)]}
+        {"activeOutput":"\(s.activeOutputName)","portalOutputActive":\(s.isPortalOutputActive),"blackHoleCaptureReady":\(s.blackHoleCaptureReady),"blackHoleVolume":\(String(format: "%.3f", s.blackHoleVolume)),"blackHoleMuted":\(s.blackHoleMuted),"streaming":\(s.streaming),"targetLatencyMs":\(s.targetLatencyMs),"dualMono":\(s.dualMono),"studioDsp":\(s.studioDsp),"usbFormat":"Float32-Lossless","resampler":"8-tap-BlackmanHarris-Sinc","syncPortalButtons":\(s.syncPortalButtons),"syncedPortalVolume":\(s.syncedPortalVolume),"leftDeviceId":"\(s.leftDeviceId)","rightDeviceId":"\(s.rightDeviceId)","totalAudioPackets":\(s.totalPackets),"peakL":\(String(format: "%.4f", s.peakL)),"peakR":\(String(format: "%.4f", s.peakR)),"appliedGain":\(String(format: "%.2f", s.appliedGain)),"micEnabled":\(s.micEnabled),"micDevice":"\(s.micDeviceName)","micDeviceReady":\(s.micDeviceReady),"activeInput":"\(s.activeInputName)","portalInputActive":\(s.isPortalInputActive),"micStreamingL":\(s.micStreamingL),"micStreamingR":\(s.micStreamingR),"micPeakL":\(String(format: "%.4f", s.micPeakL)),"micPeakR":\(String(format: "%.4f", s.micPeakR)),"micPacketsL":\(s.micPacketsL),"micPacketsR":\(s.micPacketsR),"micAecL":\(s.micAecL),"micAecR":\(s.micAecR),"peers":[\(peersJson)]}
         """
     }
 
@@ -1512,7 +2041,7 @@ final class PortalStereoEngine {
             base[4] = TYPE_CONFIG
             base[5] = role
             base[6] = UInt8(bitPattern: setVolume)
-            base[7] = cfg.syncPortalButtons ? 0x01 : 0x00
+            base[7] = (cfg.syncPortalButtons ? 0x01 : 0x00) | ((cfg.micEnabled ?? true) ? 0x02 : 0x00)
             writeBE32(base, 8, UInt32(cfg.targetLatencyMs))
             writeBE32(base, 12, seq)
             sendUdp(base, length: 16, to: peer.addr)
@@ -2001,6 +2530,27 @@ final class PortalStereoEngine {
                 } else if path.hasPrefix("/dsp") {
                     if path.contains("on=0") { setStudioDsp(false) }
                     else if path.contains("on=1") { setStudioDsp(true) }
+                } else if path.hasPrefix("/mic-record") {
+                    var sec: Double = 5.0
+                    var outPath = "/tmp/portal-mic-test.wav"
+                    if let rng = path.range(of: "sec=") {
+                        let raw = String(path[rng.upperBound...].prefix(while: { $0.isNumber || $0 == "." }))
+                        if let v = Double(raw) { sec = v }
+                    }
+                    if let rng = path.range(of: "out=") {
+                        let raw = String(path[rng.upperBound...].prefix(while: { $0 != "&" && $0 != " " }))
+                        if let decoded = raw.removingPercentEncoding, !decoded.isEmpty { outPath = decoded }
+                    }
+                    let recBody = recordMicWavJSON(seconds: sec, outputPath: outPath)
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(recBody.utf8.count)\r\nConnection: close\r\n\r\n\(recBody)"
+                    _ = resp.withCString { ptr in write(cfd, ptr, strlen(ptr)) }
+                    close(cfd)
+                    continue
+                } else if path.hasPrefix("/mic") {
+                    if path.contains("on=0") { setMicEnabled(false) }
+                    else if path.contains("on=1") { setMicEnabled(true) }
+                } else if path.hasPrefix("/select-input") {
+                    selectPortalMicInput()
                 }
 
                 let body = statusJSON()
@@ -2133,6 +2683,32 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         monoItem.state = snap.dualMono ? .on : .off
         menu.addItem(monoItem)
 
+        menu.addItem(NSMenuItem.separator())
+        let micStatusText: String
+        if !snap.micEnabled {
+            micStatusText = "Stereo Mic: Off"
+        } else if snap.micDeviceReady {
+            let lr = (snap.micStreamingL ? "L✓" : "L…") + " " + (snap.micStreamingR ? "R✓" : "R…")
+            micStatusText = "Stereo Mic: \(snap.micDeviceName) (\(lr))"
+        } else {
+            let lr = (snap.micStreamingL ? "L✓" : "L…") + " " + (snap.micStreamingR ? "R✓" : "R…")
+            micStatusText = "Stereo Mic: \(lr) — install BlackHole 16ch for Mac input"
+        }
+        let micInfoItem = NSMenuItem(title: micStatusText, action: nil, keyEquivalent: "")
+        micInfoItem.isEnabled = false
+        menu.addItem(micInfoItem)
+
+        let micToggleItem = NSMenuItem(title: "Enable Portal Stereo Mic (L/R)", action: #selector(onToggleMic), keyEquivalent: "")
+        micToggleItem.target = self
+        micToggleItem.state = snap.micEnabled ? .on : .off
+        menu.addItem(micToggleItem)
+
+        let useMicItem = NSMenuItem(title: "Use Portal Stereo Mic as Mac Input", action: #selector(onUsePortalInput), keyEquivalent: "")
+        useMicItem.target = self
+        useMicItem.state = snap.isPortalInputActive ? .on : .off
+        useMicItem.isEnabled = snap.micDeviceReady
+        menu.addItem(useMicItem)
+
         let volSub = NSMenu()
         let presets: [(String, Int)] = [
             ("Mute (0/18)", 0), ("Quiet (6/18)", 6), ("Medium (10/18)", 10),
@@ -2179,6 +2755,8 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func onTestChime() { engine.triggerTestChime() }
     @objc func onToggleDualMono() { engine.setDualMono(!engine.snapshot().dualMono) }
     @objc func onToggleStudioDsp() { engine.setStudioDsp(!engine.snapshot().studioDsp) }
+    @objc func onToggleMic() { engine.setMicEnabled(!engine.snapshot().micEnabled) }
+    @objc func onUsePortalInput() { engine.selectPortalMicInput() }
     @objc func onSetPortalVol(_ sender: NSMenuItem) { engine.setSyncedPortalVolume(sender.tag) }
     @objc func onToggleSyncButtons() { engine.setSyncPortalButtons(!engine.snapshot().syncPortalButtons) }
     @objc func onSetLatency(_ sender: NSMenuItem) { engine.setTargetLatencyMs(sender.tag) }
